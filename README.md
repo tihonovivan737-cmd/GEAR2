@@ -1,33 +1,76 @@
-# Inkling 2 Mini: GEAR² research prototype
+# GEAR² for Inkling 2 Mini — research implementation
 
-**Status: incomplete research prototype. It is not a training or deployment pipeline.**
-The selected target is Inkling 2 Mini UD-Q2_K_XL (PolyStrata GGUF); the FFN-to-MoE project supplies text datasets only. Qwen activations cannot be reused. Server files, GPUs and model presence have not been verified.
+**Experimental:** the pipeline is CPU-tested on a tiny random Inkling2Loop, not the real 26B model or two RTX 3090. PolyStrata integration is out of scope.
 
-## What exists
+**The requested UD-Q2_K_XL GGUF is not supported yet.** Transformers 5.25.1 does not list `inkling2_loop` as a supported GGUF architecture; gguf 0.19.0 also cannot parse one of this file's tensor types (42). The program fails explicitly rather than silently using different weights. A verified GGUF loader and differentiable adapter for its packed expert tensors are still needed. Unsloth has a separate experimental packed-GGUF implementation, but it has not been integrated or tested here.
 
-- `gear_reference.py`: a NumPy, unoptimized reference of paper equations 5–10 for a single already-recorded layer pass. A boolean mask marks experts retained; router output must come from the original model and original top-k weights are not renormalized. Calibration fits weighted scales and errors on co-activations, with a configurable minimum count (default 16, an adaptation; use 1 to match the paper's stated non-empty rule). Gated proxy uses threshold, mean is fallback; low-rank residual is a forward function only. Indices break equal-error ties, rather than original router top-k order; this is a known deviation.
-- `test_gear.py`: synthetic tests only; no model or hardware test.
-- `split_data.py`: splits existing `train.jsonl` by text hash into calibration (75%), distillation (15%) and dev (10%); checks exact normalized overlap against the separate `eval.jsonl`. It cannot detect paraphrases, shared dataset passages, benchmark contamination, or training-data overlap. Keep the original eval and benchmark sets untouched.
+The implementation accepts an Inkling2Loop Transformers model with unpacked floating-point expert tensors. That is a different baseline from the requested Q2 GGUF; never report its measurements as Q2 results. The actual model could require more memory than two 24-GB cards provide.
 
-## What is missing
+## Pipeline
 
-No Inkling GGUF activation/route capture, REAP mask estimation, differentiable end-to-end KL distillation, threshold NLL search, physical expert removal, export, PolyStrata integration, full-model metrics or benchmarking are implemented. The code cannot yet optimize or run the model. A compatible runtime for GGUF weights, extra loop-pass-aware tracing, and a differentiable teacher/student backend must be implemented and validated first. Transformers and GGUF may use different weights/precision; report any change and remeasure baseline on identical inputs. The three loop passes reuse weights; statistics and residual sharing across passes need a deliberate policy and validation. Existing `--tail-skip 4` changes the model; compare like with like and separately measure with it disabled.
+1. Split the previous experiment's training JSONL deterministically into calibration, distillation and dev, checking exact normalized text overlap with untouched held-out eval. Near-duplicates or benchmark contamination require independent investigation.
+2. Freeze original parameters and collect expert outputs, original routing indices and weights, including repeated loop visits. **Adaptation:** pool statistics and share a residual across visits of each physical layer; the paper did not test looped Inkling.
+3. Rank experts by router-weighted output norm (REAP-inspired), prune 25% by default, retain original router and original route weights.
+4. Fit paper-style weighted pairwise scales. Use the best co-activated retained expert if reliable, otherwise the removed expert's calibrated mean. Choose threshold using dev NLL, never held-out eval.
+5. Train a rank-32 `missing_mass * B @ A @ x` residual with end-to-end forward KL distillation, frozen original parameters, AdamW, 64 steps and clipping. This is a research reference implementation, not authors' released code.
+6. Compare teacher, GEAR and GEAR² on the same held-out text for perplexity and on ARC-Challenge, CommonsenseQA, MMLU high-school math and CS. The scripts save counts, scores, greedy generation throughput, sampled process RSS and per-GPU process usage. Routed-expert parameter uses per token include loop visits and exclude attention; they are not total unique active parameters. Generation disables KV cache and is not production throughput.
+7. Optional `--compact` physically removes pruned rows from unpacked floating-point expert tensors, validating unchanged logits before/after. `compacted-experts.pt` is an overlay, not a standalone model: load the exact same base checkpoint, then call `gear2_torch.load_compacted(model, path)`. This initially loads the full checkpoint. `gear2.pt` contains only calibration and residual weights.
 
-## Dataset preparation on server
+## Setup
 
-Use the previous project's data.py and exact identifiers if the files are missing. Generate into a NEW directory; do not overwrite the old run:
+First install a CUDA PyTorch build suitable for the server using the official PyTorch installation selector. Then:
 
 ```bash
-cd ~/FFN-to-MoE
+git clone https://github.com/tihonovivan737-cmd/GEAR2.git
+cd GEAR2
+python3 -m venv .venv --system-site-packages
 source .venv/bin/activate
-python data.py --output "$HOME/inkling-gear2-data/raw" --per-domain 4096 --eval-per-domain 256
-python /path/to/inkling-gear2/split_data.py --train "$HOME/inkling-gear2-data/raw/train.jsonl" --eval "$HOME/inkling-gear2-data/raw/eval.jsonl" --out "$HOME/inkling-gear2-data/splits"
+pip install -r requirements.txt
+python -m unittest -v test_torch
+python smoke_pipeline.py
 ```
 
-If existing train/eval JSONL files are usable, point the script at them instead. Retain evaluation data separately; verify dataset versions, split provenance, hashes, benchmark disjointness and licenses. Texts for code, maths, QA and general language come from the prior experiment, not from model activation traces.
+The smoke test needs no model download or GPU. It verifies calibration, distillation, compaction, and overlay reloading on a tiny randomized real Inkling2Loop model. Synthetic tests cannot establish real-model accuracy or correctness on packed weights.
 
-## Reproduction status
+## Prepare existing data
 
-Paper: https://arxiv.org/html/2611.20616v1. Original GEAR² calibrates routing co-activations and trains one missing-mass-weighted low-rank residual per layer by end-to-end forward KL. It freezes original model weights, uses rank 32, 64 steps, AdamW 5e-4, temperature 1, gradient clipping 1; threshold is selected on separate dev data. The paper did not test Inkling and looped-layer adaptation is not specified. We have not located official source code. The included numerical reference is not a replacement for end-to-end distillation.
+This reads the previous run but writes a new directory. If inputs are missing, use the previous project's `data.py` to prepare them in a separate directory; do not use Qwen's saved activations.
 
-Test with `python test_gear.py` (NumPy needed). Only synthetic CPU tests have been run. No promises about 2x3090 fit, speed, quality or GEAR² correctness of an eventual implementation can be made without executing it.
+```bash
+python split_data.py \
+  --train ~/FFN-to-MoE/run-full-fp16/train.jsonl \
+  --eval ~/FFN-to-MoE/run-full-fp16/eval.jsonl \
+  --out ~/inkling-gear2-data/splits
+```
+
+## Run with unpacked floating-point Inkling weights
+
+`MODEL` must refer to a verified local Transformers checkpoint with tokenizer/config and floating-point expert tensors; **this is not the UD-Q2_K_XL GGUF**. The first run should use low sample counts as a smoke test, then a new output directory for the full run. Two 24-GB GPUs are not guaranteed to fit the dequantized model, activations and logits; disk/meta offloading is rejected and CUDA OOM is possible.
+
+```bash
+MODEL=/path/to/unpacked-inkling-checkpoint
+python experiment.py \
+  --model "$MODEL" \
+  --data ~/inkling-gear2-data/splits \
+  --eval ~/FFN-to-MoE/run-full-fp16/eval.jsonl \
+  --output ~/inkling-gear2-runs/smoke \
+  --sequence-length 128 --calibration-samples 128 \
+  --dev-samples 4 --distill-samples 4 --eval-samples 4 \
+  --steps 2 --task-limit 0 --generation-tokens 4 --compact
+```
+
+Increase `--calibration-samples` if any expert was never observed. After a successful smoke run, start a new output directory with defaults:
+
+```bash
+python experiment.py \
+  --model "$MODEL" \
+  --data ~/inkling-gear2-data/splits \
+  --eval ~/FFN-to-MoE/run-full-fp16/eval.jsonl \
+  --output ~/inkling-gear2-runs/full --compact
+```
+
+`manifest.json` records arguments, versions, input hashes and source hashes; `gear2.pt` is the learned adaptation; `compacted-experts.pt` is the optional compressed overlay; `tasks.json` preserves selected questions; `results.json` is written after each evaluation mode. Metrics sample RSS and each GPU process every 100 ms and can miss brief peaks. Total process VRAM includes resident model memory. Run each mode in a fresh process for strict isolated peak comparison. `task_accuracy` refuses non-single-token answer labels; resolve tokenizer differences instead of silently changing the evaluation.
+
+No speedup, memory saving, Q2 equivalence or retained model quality is claimed without real-device measurements. The existing laptop's `--tail-skip 4` changes behavior: any comparison must document or disable it.
+
+Method reference: https://arxiv.org/html/2611.20616v1. The article uses different MoE models, 25%/50% pruning, 100 × 4096 calibration tokens, rank 32 and 64 distillation steps. Here defaults are smaller and route statistics are pooled across loop visits; this is an adaptation.
