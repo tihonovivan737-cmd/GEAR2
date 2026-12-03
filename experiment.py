@@ -92,10 +92,6 @@ def run(args):
     torch.manual_seed(args.seed); random.seed(args.seed)
     if args.device_map == 'auto' and not torch.cuda.is_available():
         raise RuntimeError('CUDA required for the full Inkling experiment')
-    if args.gguf_file:
-        from transformers.modeling_gguf_pytorch_utils import GGUF_SUPPORTED_ARCHITECTURES
-        if 'inkling2_loop' not in GGUF_SUPPORTED_ARCHITECTURES:
-            raise RuntimeError('Installed Transformers cannot load inkling2_loop GGUF. Do not silently substitute weights. A verified GGUF loader is required.')
     out=args.output
     out.mkdir(parents=True,exist_ok=False)
     paths={key:args.data/(key+'.jsonl') for key in ('calibration','distill','dev')}
@@ -117,11 +113,24 @@ def run(args):
     try: manifest['pip_freeze']=subprocess.check_output([sys.executable,'-m','pip','freeze'],text=True).splitlines()
     except Exception: manifest['pip_freeze']=None
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
-    tokenizer=AutoTokenizer.from_pretrained(args.model,trust_remote_code=False)
-    kwargs={'device_map':args.device_map,'dtype':torch.float16,'trust_remote_code':False}
-    if args.gguf_file: kwargs['gguf_file']=args.gguf_file
-    print('Loading model:',args.model,flush=True)
-    model=AutoModelForCausalLM.from_pretrained(args.model,**kwargs)
+    if args.gguf_file:
+        from inkling_gguf import load, SHA, TOKENIZER_REPO, TOKENIZER_REV
+        from huggingface_hub import hf_hub_download
+        from transformers import PreTrainedTokenizerFast
+        tokenizer_file = hf_hub_download(TOKENIZER_REPO, "tokenizer.json", revision=TOKENIZER_REV)
+        tokenizer = PreTrainedTokenizerFast(tokenizer_file=tokenizer_file)
+        if tokenizer.encode("Hello, world!", add_special_tokens=False) != [32269, 11, 150770, 0]:
+            raise RuntimeError("Inkling tokenizer sanity check failed")
+        path = Path(args.gguf_file).expanduser()
+        model = load(path, args.weight_cache, args.device_map)
+        manifest.update(gguf_sha256=SHA, tokenizer_revision=TOKENIZER_REV,
+                        layer_devices=model.gear2_layer_devices,
+                        weight_execution="GGUF decoded to FP16 with designated FP32 modules")
+        (out/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+    else:
+        tokenizer=AutoTokenizer.from_pretrained(args.model,trust_remote_code=False)
+        model=AutoModelForCausalLM.from_pretrained(args.model,device_map=args.device_map,
+                                                  dtype=torch.float16,trust_remote_code=False)
     if model.config.model_type not in ('inkling2_loop','inkling2_loop_text'):
         raise ValueError(f'not Inkling2Loop: {model.config.model_type}')
     model.eval()
@@ -206,8 +215,10 @@ def run(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--model',required=True,help='HF repo or local model folder with tokenizer and config')
-    p.add_argument('--gguf-file',help='GGUF filename relative to --model, if supported by installed Transformers')
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument('--model',help='HF repo or local model folder with tokenizer and config')
+    source.add_argument('--gguf-file',help='local Inkling 2 Mini UD-Q2_K_XL GGUF path')
+    p.add_argument('--weight-cache',type=Path,default=Path.home()/'.cache/gear2')
     p.add_argument('--data',type=Path,required=True,help='directory from split_data.py')
     p.add_argument('--eval',type=Path,required=True,help='untouched held-out JSONL')
     p.add_argument('--output',type=Path,required=True,help='new output directory')

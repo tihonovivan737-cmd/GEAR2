@@ -65,34 +65,29 @@ class GearExperts(nn.Module):
     @torch.no_grad()
     def observe(self, y, ids, weights):
         # y [T,K,D], sums over loop passes intentionally pooled for shared layers.
-        y = y.detach().float()
-        for slot in range(ids.shape[1]):
-            for i in torch.unique(ids[:, slot]).tolist():
-                if i < 0 or i >= self.n: continue
-                sel = ids[:, slot] == i
-                yi = y[sel, slot]
-                self.count[i] += sel.sum()
-                self.sum_output[i] += yi.double().sum(0)
-                self.reap[i] += (weights[sel, slot].float().abs() * yi.norm(dim=-1)).double().sum()
-                for other in range(ids.shape[1]):
-                    js = ids[sel, other]
-                    ys = y[sel, other]
-                    for j in torch.unique(js).tolist():
-                        if j < 0 or j >= self.n or i == j: continue
-                        pair = js == j
-                        a, b = yi[pair].double(), ys[pair].double()
-                        w = a.norm(dim=-1)
-                        self.cross[i,j] += (w * (a*b).sum(-1)).sum()
-                        self.source_sq[i,j] += (w * b.square().sum(-1)).sum()
-                        self.target_sq[i,j] += (w * a.square().sum(-1)).sum()
-                        self.pairs[i,j] += pair.sum()
+        y = y.detach().double()
+        valid = (ids >= 0) & (ids < self.n)
+        experts = ids[valid]
+        norm = y.norm(dim=-1)
+        self.count.index_add_(0, experts, torch.ones_like(experts, dtype=y.dtype))
+        self.sum_output.index_add_(0, experts, y[valid])
+        self.reap.index_add_(0, experts, (weights.abs() * norm)[valid])
+        # Each token contributes one K-by-K Gram matrix, independent of E.
+        dot = torch.bmm(y, y.transpose(1, 2))
+        left, right = ids.unsqueeze(2), ids.unsqueeze(1)
+        pair = valid.unsqueeze(2) & valid.unsqueeze(1) & (left != right)
+        index = (left * self.n + right)[pair]
+        importance = norm.unsqueeze(2)
+        for dest, values in ((self.cross, importance * dot),
+                             (self.source_sq, importance * norm.square().unsqueeze(1)),
+                             (self.target_sq, importance * norm.square().unsqueeze(2).expand_as(dot))):
+            dest.view(-1).index_add_(0, index, values[pair])
+        self.pairs.view(-1).index_add_(0, index, torch.ones_like(index))
 
     @torch.no_grad()
     def finalize(self, prune_fraction):
         if not 0 < prune_fraction < 1: raise ValueError('pruning fraction must be in (0,1)')
-        if (self.count == 0).any():
-            raise RuntimeError('Some experts never observed: increase calibration data')
-        self.mean.copy_((self.sum_output / self.count[:,None]).float())
+        self.mean.copy_((self.sum_output / self.count.clamp_min(1)[:,None]).float())
         self.scale.copy_((self.cross / (self.source_sq + 1e-3)).clamp(-4,4).float())
         s = self.scale.double()
         numerator = self.target_sq - 2*s*self.cross + s.square()*self.source_sq
@@ -100,7 +95,10 @@ class GearExperts(nn.Module):
         self.error.masked_fill_(self.pairs == 0, float('inf'))
         count = max(1, min(self.n-1, round(prune_fraction*self.n)))
         self.keep.fill_(True)
-        self.keep[self.reap.argsort()[:count]] = False
+        observed = torch.where(self.count > 0)[0]
+        if observed.numel() < count:
+            raise RuntimeError('Too few observed experts for this pruning fraction; increase calibration samples')
+        self.keep[observed[self.reap[observed].argsort()[:count]]] = False
 
     @torch.no_grad()
     def compact(self):

@@ -1,10 +1,22 @@
 # GEAR² for Inkling 2 Mini — research implementation
 
-**Experimental:** the pipeline is CPU-tested on a tiny random Inkling2Loop, not the real 26B model or two RTX 3090. PolyStrata integration is out of scope.
+## Server launch for the downloaded UD-Q2_K_XL
 
-**The requested UD-Q2_K_XL GGUF is not supported yet.** Transformers 5.25.1 does not list `inkling2_loop` as a supported GGUF architecture; gguf 0.19.0 also cannot parse one of this file's tensor types (42). The program fails explicitly rather than silently using different weights. A verified GGUF loader and differentiable adapter for its packed expert tensors are still needed. Unsloth has a separate experimental packed-GGUF implementation, but it has not been integrated or tested here.
+Run on the Linux server with the two RTX 3090s, Python 3.11+ and a CUDA-enabled PyTorch. From the repository directory:
 
-The implementation accepts an Inkling2Loop Transformers model with unpacked floating-point expert tensors. That is a different baseline from the requested Q2 GGUF; never report its measurements as Q2 results. The actual model could require more memory than two 24-GB cards provide.
+```bash
+git pull --ff-only
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+bash run_gguf.sh inspect
+bash run_gguf.sh smoke
+bash run_gguf.sh full
+```
+
+The launcher expects `~/models/Inkling-2-Mini-UD-Q2_K_XL/Inkling-2-Mini-UD-Q2_K_XL.gguf`. Override with `MODEL=/actual/file.gguf`. It reads the previous Qwen project's train/eval JSONLs, falling back to its data.py in a new directory when files are missing. Every run gets its own directory under `~/inkling-gear2-runs`. Set `WEIGHT_CACHE` and `RUN_ROOT` to disks with room. Allow 50 GiB free for the reusable decoded cache and another 40 GiB for the full compact overlay. Saving the overlay can also temporarily require tens of GiB of host RAM. The smoke run skips the large overlay and the task benchmarks.
+
+The GGUF loader checks the exact source SHA-256, maps all 744 GGUF tensors, applies per-expert scales, restores convolution and relative-bias layouts and removes padded LM head rows. It uses the pinned llama.cpp gguf-py decoder, including Q2_0. Inspection decoded samples across all physical layers on the actual local file. Full numerical parity with native GGUF inference and the full two-GPU run still require verification. The experiment evaluates the same decoded weights for both teacher and student. Computation uses FP16 with designated FP32 modules. CUDA placement reserves headroom and uses CPU for overflow layers. CPU fallback can dominate generation time. The tokenizer JSON is fetched once from a fixed revision of the model repository. No PolyStrata integration.
 
 ## Pipeline
 
