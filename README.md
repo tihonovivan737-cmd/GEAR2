@@ -24,7 +24,7 @@ The GGUF loader checks the exact source SHA-256, maps all 744 GGUF tensors, appl
 2. Freeze original parameters and collect expert outputs, original routing indices and weights, including repeated loop visits. **Adaptation:** pool statistics and share a residual across visits of each physical layer; the paper did not test looped Inkling.
 3. Rank experts by router-weighted output norm (REAP-inspired), prune 25% by default, retain original router and original route weights.
 4. Fit paper-style weighted pairwise scales. Use the best co-activated retained expert if reliable, otherwise the removed expert's calibrated mean. Choose threshold using dev NLL, never held-out eval.
-5. Train a rank-32 `missing_mass * B @ A @ x` residual with end-to-end forward KL distillation, frozen original parameters, AdamW, 64 steps and clipping. This is a research reference implementation, not authors' released code.
+5. Train a rank-32 `missing_mass * B @ A @ x` residual with end-to-end forward KL distillation, frozen original parameters, AdamW, `--distill-epochs` shuffled passes over the distill split, fixed-dev KL/NLL logging and best-dev-KL restore, and clipping. This is a research reference implementation, not authors' released code.
 6. Compare teacher, GEAR and GEAR² on the same held-out text for perplexity and on ARC-Challenge, CommonsenseQA, MMLU high-school math and CS. The scripts save counts, scores, greedy generation throughput, sampled process RSS and per-GPU process usage. Routed-expert parameter uses per token include loop visits and exclude attention; they are not total unique active parameters. Generation disables KV cache and is not production throughput.
 7. Optional `--compact` physically removes pruned rows from unpacked floating-point expert tensors, validating unchanged logits before/after. `compacted-experts.pt` is an overlay, not a standalone model: load the exact same base checkpoint, then call `gear2_torch.load_compacted(model, path)`. This initially loads the full checkpoint. `gear2.pt` contains only calibration and residual weights.
 
@@ -68,7 +68,7 @@ python experiment.py \
   --output ~/inkling-gear2-runs/smoke \
   --sequence-length 128 --calibration-samples 128 \
   --dev-samples 4 --distill-samples 4 --eval-samples 4 \
-  --steps 2 --task-limit 0 --generation-tokens 4 --compact
+  --distill-epochs 1 --log-every 1 --dev-eval-batches 1 --task-limit 0 --generation-tokens 4 --compact
 ```
 
 Increase `--calibration-samples` if any expert was never observed. After a successful smoke run, start a new output directory with defaults:
@@ -79,6 +79,12 @@ python experiment.py \
   --data ~/inkling-gear2-data/splits \
   --eval ~/FFN-to-MoE/run-full-fp16/eval.jsonl \
   --output ~/inkling-gear2-runs/full --compact
+```
+
+Full 50% pruning with 4 shuffled distillation epochs over 512 examples (2048 updates), a 64-example dev threshold sweep and 4 fixed dev batches for KL/NLL tracking:
+
+```bash
+bash run_gguf.sh full50
 ```
 
 `manifest.json` records arguments, versions, input hashes and source hashes; `gear2.pt` is the learned adaptation; `compacted-experts.pt` is the optional compressed overlay; `tasks.json` preserves selected questions; `results.json` is written after each evaluation mode. Metrics sample RSS and each GPU process every 100 ms and can miss brief peaks. Total process VRAM includes resident model memory. Run each mode in a fresh process for strict isolated peak comparison. `task_accuracy` refuses non-single-token answer labels; resolve tokenizer differences instead of silently changing the evaluation.

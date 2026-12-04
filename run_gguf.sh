@@ -6,9 +6,9 @@ prior="${PREVIOUS_PROJECT:-$HOME/FFN-to-MoE}"
 mode="${1:-smoke}"
 case "$mode" in
   inspect) exec python inkling_gguf.py "$model" --inspect ;;
-  smoke) options=(--sequence-length 64 --calibration-samples 256 --dev-samples 2 --distill-samples 2 --eval-samples 4 --steps 2 --task-limit 0 --generation-tokens 2) ;;
+  smoke) options=(--sequence-length 64 --calibration-samples 256 --dev-samples 2 --distill-samples 2 --eval-samples 4 --distill-epochs 1 --log-every 1 --dev-eval-batches 1 --task-limit 0 --generation-tokens 2) ;;
   full) options=(--eval-samples 1024 --compact --prune-fraction "${PRUNE_FRACTION:-0.25}") ;;
-  full50) options=(--eval-samples 1024 --compact --prune-fraction 0.50) ;;
+  full50) options=(--eval-samples 1024 --compact --prune-fraction 0.50 --dev-samples 64 --distill-samples 512 --distill-epochs 4 --log-every 64 --dev-eval-batches 4) ;;
   *) echo "Usage: bash run_gguf.sh inspect|smoke|full|full50" >&2; exit 2 ;;
 esac
 test -r "$model" || { echo "Missing GGUF: $model" >&2; exit 1; }

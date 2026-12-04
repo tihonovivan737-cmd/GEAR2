@@ -166,25 +166,53 @@ def run(args):
     optimizer=torch.optim.AdamW(params,lr=args.learning_rate)
     train=list(batches(sets['distill'],tokenizer,args.sequence_length,args.distill_samples))
     model.eval()  # freeze dropout; gradients remain enabled for A/B
-    history=[]
-    for step in range(args.steps):
-        ids=train[step%len(train)]
-        set_mode(wrappers,'teacher')
-        with torch.no_grad(): teacher=logits(model,ids).detach()
-        set_mode(wrappers,'gear2',float(best))
-        optimizer.zero_grad(set_to_none=True)
-        student=logits(model,ids)
-        loss=F.kl_div(F.log_softmax(student[:,:-1],dim=-1),F.softmax(teacher[:,:-1],dim=-1),reduction='sum')/(ids.shape[1]-1)
-        if not torch.isfinite(loss): raise RuntimeError('non-finite distillation loss')
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params,1.0)
-        optimizer.step()
-        history.append(float(loss.detach().cpu()))
-        print('step',step+1,'KL',history[-1],flush=True)
-    save_checkpoint(out/'gear2.pt',wrappers,{'threshold':float(best),'rank':args.rank,'prune_fraction':args.prune_fraction})
+    dev_eval=list(batches(sets['dev'],tokenizer,args.sequence_length,args.dev_eval_batches))
+    @torch.no_grad()
+    def dev_metrics():
+        kl=nll_total=tokens=0
+        for ids in dev_eval:
+            set_mode(wrappers,'teacher'); teacher=logits(model,ids)
+            set_mode(wrappers,'gear2',float(best)); student=logits(model,ids)
+            kl+=F.kl_div(F.log_softmax(student[:,:-1],dim=-1),F.softmax(teacher[:,:-1],dim=-1),reduction='sum').item()
+            target=ids[:,1:].to(student.device)
+            nll_total+=F.cross_entropy(student[:,:-1].reshape(-1,student.shape[-1]),target.reshape(-1),reduction='sum').item()
+            tokens+=target.numel()
+        return kl/tokens,nll_total/tokens
+    history=[]; best_kl=float('inf'); best_state=None; step=0
+    total_steps=args.distill_epochs*len(train)
+    for epoch in range(args.distill_epochs):
+        random.shuffle(train)
+        for ids in train:
+            set_mode(wrappers,'teacher')
+            with torch.no_grad(): teacher=logits(model,ids).detach()
+            set_mode(wrappers,'gear2',float(best))
+            optimizer.zero_grad(set_to_none=True)
+            student=logits(model,ids)
+            loss=F.kl_div(F.log_softmax(student[:,:-1],dim=-1),F.softmax(teacher[:,:-1],dim=-1),reduction='sum')/(ids.shape[1]-1)
+            if not torch.isfinite(loss): raise RuntimeError('non-finite distillation loss')
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params,1.0)
+            optimizer.step()
+            step+=1
+            history.append(float(loss.detach().cpu()))
+            if step%args.log_every==0 or step==total_steps:
+                kl,dev_nll=dev_metrics()
+                print(f'step {step}/{total_steps} epoch {epoch+1}/{args.distill_epochs} KL {history[-1]:.6f} dev_kl {kl:.6f} dev_nll {dev_nll:.6f}',flush=True)
+                if kl<best_kl:
+                    best_kl=kl
+                    best_state=[{k:getattr(w,k).detach().cpu().clone() for k in ('A','B')} for _,w in wrappers]
+            else:
+                print('step',step,'KL',history[-1],flush=True)
+    if best_state is not None:
+        for (_,w),state in zip(wrappers,best_state):
+            for k in ('A','B'): getattr(w,k).data.copy_(state[k].to(getattr(w,k).device))
+        print(f'Restored residual with best dev KL {best_kl:.6f}',flush=True)
+    save_checkpoint(out/'gear2.pt',wrappers,{'threshold':float(best),'rank':args.rank,'prune_fraction':args.prune_fraction,'distill_epochs':args.distill_epochs,'best_dev_kl':best_kl})
     tasks=prepare_tasks(args.task_limit,args.seed) if args.task_limit else []
     (out/'tasks.json').write_text(json.dumps(tasks,ensure_ascii=False,indent=2),encoding='utf-8')
     results={'threshold_nll':scores,'selected_threshold':float(best),'training_kl':history,
+             'distillation':{'samples':args.distill_samples,'epochs':args.distill_epochs,
+                             'steps':step,'best_dev_kl':best_kl},
              'pruning':{'prune_fraction':args.prune_fraction,
                         'experts_total':total_slots,'experts_removed':total_slots-kept_slots,
                         'experts_per_layer':total_slots//max(1,len(wrappers)),
@@ -243,13 +271,16 @@ def main():
     p.add_argument('--prune-fraction',type=float,default=.25); p.add_argument('--seed',type=int,default=42)
     p.add_argument('--sequence-length',type=int,default=128); p.add_argument('--calibration-samples',type=int,default=1024)
     p.add_argument('--dev-samples',type=int,default=16); p.add_argument('--distill-samples',type=int,default=64)
-    p.add_argument('--eval-samples',type=int,default=256); p.add_argument('--steps',type=int,default=64)
+    p.add_argument('--distill-epochs',type=int,default=1)
+    p.add_argument('--log-every',type=int,default=16); p.add_argument('--dev-eval-batches',type=int,default=8)
+    p.add_argument('--eval-samples',type=int,default=256)
     p.add_argument('--task-limit',type=int,default=256,help='questions per task; 0 skips task scoring')
     p.add_argument('--generation-tokens',type=int,default=32)
     p.add_argument('--compact',action='store_true',help='physically compact ordinary dense expert tensors after teacher evaluation')
     p.add_argument('--learning-rate',type=float,default=5e-4)
     args=p.parse_args()
-    if args.steps<=0 or args.sequence_length<2: p.error('steps must be positive and sequence length at least 2')
+    if min(args.distill_epochs,args.log_every,args.dev_eval_batches)<=0 or args.sequence_length<2:
+        p.error('distill-epochs, log-every and dev-eval-batches must be positive; sequence length at least 2')
     run(args)
 
 if __name__=='__main__': main()
