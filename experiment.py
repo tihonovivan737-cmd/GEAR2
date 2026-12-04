@@ -147,6 +147,15 @@ def run(args):
     for name,w in wrappers:
         try: w.finalize(args.prune_fraction)
         except RuntimeError as e: raise RuntimeError(f'{name}: {e}') from e
+    per_expert=[w.base.gate_up_proj[0].numel()+w.base.down_proj[0].numel() for _,w in wrappers]
+    total_slots=sum(w.n for _,w in wrappers); kept_slots=sum(int(w.keep.sum()) for _,w in wrappers)
+    expert_params=sum(w.n*p for (_,w),p in zip(wrappers,per_expert))
+    kept_params=sum(int(w.keep.sum())*p for (_,w),p in zip(wrappers,per_expert))
+    total_params=sum(t.numel() for t in model.parameters())
+    print(f'Prune {args.prune_fraction:.0%}: {total_slots-kept_slots}/{total_slots} experts removed '
+          f'({(total_slots-kept_slots)//max(1,len(wrappers))} per layer), expert params '
+          f'{expert_params/1e9:.2f}B -> {kept_params/1e9:.2f}B, total model '
+          f'{total_params/1e9:.2f}B -> {(total_params-expert_params+kept_params)/1e9:.2f}B', flush=True)
     scores={}
     for tau in (0.90,0.95,0.98,0.99,1.0):
         set_mode(wrappers,'gear',tau)
@@ -175,7 +184,15 @@ def run(args):
     save_checkpoint(out/'gear2.pt',wrappers,{'threshold':float(best),'rank':args.rank,'prune_fraction':args.prune_fraction})
     tasks=prepare_tasks(args.task_limit,args.seed) if args.task_limit else []
     (out/'tasks.json').write_text(json.dumps(tasks,ensure_ascii=False,indent=2),encoding='utf-8')
-    results={'threshold_nll':scores,'selected_threshold':float(best),'training_kl':history,'eval':{}}
+    results={'threshold_nll':scores,'selected_threshold':float(best),'training_kl':history,
+             'pruning':{'prune_fraction':args.prune_fraction,
+                        'experts_total':total_slots,'experts_removed':total_slots-kept_slots,
+                        'experts_per_layer':total_slots//max(1,len(wrappers)),
+                        'kept_per_layer':kept_slots//max(1,len(wrappers)),
+                        'expert_params_total':expert_params,'expert_params_kept':kept_params,
+                        'total_params':total_params,
+                        'total_params_after_prune':total_params-expert_params+kept_params},
+             'eval':{}}
     for mode in ('teacher','gear','gear2'):
         set_mode(wrappers,mode,float(best))
         if mode=='gear' and args.compact:

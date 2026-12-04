@@ -7,8 +7,9 @@ mode="${1:-smoke}"
 case "$mode" in
   inspect) exec python inkling_gguf.py "$model" --inspect ;;
   smoke) options=(--sequence-length 64 --calibration-samples 256 --dev-samples 2 --distill-samples 2 --eval-samples 4 --steps 2 --task-limit 0 --generation-tokens 2) ;;
-  full) options=(--eval-samples 1024 --compact) ;;
-  *) echo "Usage: bash run_gguf.sh inspect|smoke|full" >&2; exit 2 ;;
+  full) options=(--eval-samples 1024 --compact --prune-fraction "${PRUNE_FRACTION:-0.25}") ;;
+  full50) options=(--eval-samples 1024 --compact --prune-fraction 0.50) ;;
+  *) echo "Usage: bash run_gguf.sh inspect|smoke|full|full50" >&2; exit 2 ;;
 esac
 test -r "$model" || { echo "Missing GGUF: $model" >&2; exit 1; }
 python -c 'import torch; assert torch.cuda.device_count() >= 2, "Two CUDA GPUs required by this launcher"'
