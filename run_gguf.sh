@@ -12,7 +12,17 @@ case "$mode" in
   *) echo "Usage: bash run_gguf.sh inspect|smoke|full|full50" >&2; exit 2 ;;
 esac
 test -r "$model" || { echo "Missing GGUF: $model" >&2; exit 1; }
-python -c 'import torch; assert torch.cuda.device_count() >= 2, "Two CUDA GPUs required by this launcher"'
+python - <<'PY'
+import os
+import torch
+assert torch.cuda.device_count() >= 2, "Two CUDA GPUs required by this launcher"
+need = float(os.environ.get('MIN_FREE_GIB', '12')) * 2**30
+for i in range(torch.cuda.device_count()):
+    free, total = torch.cuda.mem_get_info(i)
+    print(f'GPU {i}: {free/2**30:.1f} GiB free of {total/2**30:.1f} GiB', flush=True)
+    if free < need:
+        raise SystemExit(f'GPU {i} has less than {need/2**30:.0f} GiB free; stop stale jobs first')
+PY
 run="${RUN_ROOT:-$HOME/inkling-gear2-runs}"
 mkdir -p "$run"
 dir=$(mktemp -d "$run/$mode-XXXXXXXX")
