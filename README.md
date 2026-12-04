@@ -81,7 +81,7 @@ python experiment.py \
   --output ~/inkling-gear2-runs/full --compact
 ```
 
-Full 50% pruning with 4 shuffled distillation epochs over 512 examples (2048 updates), a 64-example dev threshold sweep and 4 fixed dev batches for KL/NLL tracking:
+Full 50% pruning with 4 shuffled distillation epochs over 512 examples (2048 updates), a 64-example dev threshold sweep, 4 fixed dev batches for KL/NLL tracking, and evaluation of only `teacher` and `gear2` (`--eval-modes teacher,gear2`). Add `gear` to that list to measure the calibration-only ablation.
 
 ```bash
 bash run_gguf.sh full50

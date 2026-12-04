@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as root:
                 f.write(json.dumps({'text':text})+'\n')
     args=SimpleNamespace(model=str(model_path),gguf_file=None,data=data,eval=data/'eval.jsonl',output=root/'out',
         device_map='cpu',rank=2,prune_fraction=.25,seed=42,sequence_length=16,calibration_samples=16,
-        dev_samples=2,distill_samples=4,eval_samples=2,distill_epochs=1,log_every=1,dev_eval_batches=1,learning_rate=.0005,task_limit=0,
+        dev_samples=2,distill_samples=4,eval_samples=2,distill_epochs=1,log_every=1,dev_eval_batches=1,eval_modes='teacher,gear,gear2',learning_rate=.0005,task_limit=0,
         generation_tokens=2,compact=True)
     run(args)
     result=json.loads((root/'out'/'results.json').read_text())

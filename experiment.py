@@ -221,10 +221,16 @@ def run(args):
                         'total_params':total_params,
                         'total_params_after_prune':total_params-expert_params+kept_params},
              'eval':{}}
-    for mode in ('teacher','gear','gear2'):
-        set_mode(wrappers,mode,float(best))
-        if mode=='gear' and args.compact:
+    order={'teacher':0,'gear':1,'gear2':2}
+    modes={m.strip() for m in args.eval_modes.split(',') if m.strip()}
+    unknown=modes-set(order)
+    if not modes or unknown: raise ValueError(f'eval-modes must be a non-empty subset of {sorted(order)}, got {sorted(unknown)}')
+    modes=sorted(modes,key=order.get)
+    compacted=False
+    for mode in modes:
+        if mode!='teacher' and args.compact and not compacted:
             # Compare before/after compaction on identical inputs before reporting it.
+            set_mode(wrappers,'gear',float(best))
             ids=next(batches(sets['dev'],tokenizer,args.sequence_length,1))
             with torch.no_grad(): before=logits(model,ids).detach().cpu()
             for _,w in wrappers: w.compact()
@@ -233,6 +239,8 @@ def run(args):
             if max_diff > 1e-3: raise RuntimeError(f'compaction changed logits: max abs difference {max_diff}')
             results['compaction_max_logit_difference']=max_diff
             save_compacted(out/'compacted-experts.pt',wrappers,{'model':args.model,'gguf_file':args.gguf_file,'threshold':float(best)})
+            compacted=True
+        set_mode(wrappers,mode,float(best))
         for i in range(torch.cuda.device_count()): torch.cuda.reset_peak_memory_stats(i)
         started=time.perf_counter()
         with Monitor() as monitor:
@@ -274,6 +282,7 @@ def main():
     p.add_argument('--distill-epochs',type=int,default=1)
     p.add_argument('--log-every',type=int,default=16); p.add_argument('--dev-eval-batches',type=int,default=8)
     p.add_argument('--eval-samples',type=int,default=256)
+    p.add_argument('--eval-modes',default='teacher,gear,gear2',help='comma-separated subset of teacher,gear,gear2')
     p.add_argument('--task-limit',type=int,default=256,help='questions per task; 0 skips task scoring')
     p.add_argument('--generation-tokens',type=int,default=32)
     p.add_argument('--compact',action='store_true',help='physically compact ordinary dense expert tensors after teacher evaluation')
