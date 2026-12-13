@@ -1,0 +1,136 @@
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 5a2bff8c7..6deed18f5 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -6297,7 +6297,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+             for (int k = 0; k < n_used_; ++k) w_all += w[k];
+             for (int k = 0; k < n_used_; ++k) {
+                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
+-                if (block_pass_ && w[k] == 0.f) continue;
++                if ((block_pass_ && w[k] == 0.f) || ids[k] == -1) continue;
+                 if (opt_.route_top > 0 && k >= opt_.route_top) {   // --route-top: the token's last places
+                     ++stats_.tail_experts;
+                     continue;
+@@ -9172,6 +9172,7 @@ void Engine::run(const int32_t* tokens, int n) {
+     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
+     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+     carry_in(pos_ - pass_at_, n);
++#include "gear2.inc"
+ 
+     // A token alone, or a window of guessed ones, hands the card the same launches every time, some thirty a
+     // layer up to the router, and they cost this thread more than the card.  They are recorded once, a graph a
+diff --git a/engine/src/poly/gear2.inc b/engine/src/poly/gear2.inc
+new file mode 100644
+index 000000000..c953fb948
+--- /dev/null
++++ b/engine/src/poly/gear2.inc
+@@ -0,0 +1,109 @@
++// Single-sequence Inkling GEAR2 path. Included in Engine::run after embedding.
++// The compact expert cache uses 64 slots; original routing still has 128 scores.
++if (const auto* threshold = gg_->find("gear2.threshold")) {
++    if (n_expert_ != 64 || n_used_ != 8 || n_embd_ != 2304 || n_layer_ != 24 ||
++        n >= kStageRows || split_ || block_pass_ || opt_.batch || opt_.tail_skip ||
++        opt_.skip_weight > 0 || opt_.route_top > 0 || opt_.graphs)
++        throw std::runtime_error("GEAR2 requires single GPU, --no-graphs --prompt-batch 8, no route skipping");
++    const auto read = [&](const TensorInfo* t, size_t count) {
++        if (!t || t->type != kTypeF32 || t->elements() != count ||
++            home(*t).payload(*t) != count * sizeof(float))
++            throw std::runtime_error("Invalid GEAR2 tensor");
++        return reinterpret_cast<const float*>(home(*t).data(*t));
++    };
++    const float tau = *read(threshold, 1);
++    constexpr int D = 2304, E = 128, K = 8, R = 32;
++    std::vector<int32_t> ids(n * K);
++    std::vector<float> weights(n * K), correction(n * D);
++    prefetch_k_ = 0;
++    for (int il = lo_; il < hi_; il = next_layer(il)) {
++        auto& layer = layers_[(size_t)il];
++        const auto matrix = [&](const char* key, size_t size) { return read(tensor(il, key), size); };
++        const float* router = matrix("gear2.router", E * D);
++        const float* bias = matrix("gear2.bias", E);
++        const float* map = matrix("gear2.map", E);
++        const float* err = matrix("gear2.error", E * E);
++        const float* scale = matrix("gear2.scale", E * E);
++        const float* mean = matrix("gear2.mean", E * D);
++        const float* A = matrix("gear2.A", R * D);
++        const float* B = matrix("gear2.B", D * R);
++        int kept = 0;
++        for (int i = 0; i < E; ++i)
++            if (map[i] != -1.f && map[i] != float(kept++)) throw std::runtime_error("Bad GEAR2 map");
++        if (kept != 64) throw std::runtime_error("Bad GEAR2 expert count");
++        layer_head(layer, il, n);
++        ck(cudaMemcpyAsync(h_x_, xn_, n * D * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "GEAR2 input");
++        ck(cudaEventRecord((cudaEvent_t)ev_, cs(st_)), "GEAR2 router");
++        moe_shared(layer, il, n);
++        ck(cudaEventSynchronize((cudaEvent_t)ev_), "GEAR2 input");
++        std::fill(correction.begin(), correction.end(), 0.f);
++        std::fill(weights.begin(), weights.end(), 0.f);
++        const auto row = [&](int t) {
++            const float* x = h_x_ + t * D;
++            float* delta = correction.data() + t * D;
++            float* w = weights.data() + t * K;
++            int32_t* slots = ids.data() + t * K;
++            float score[E], pick[E], sum = 0.f;
++            int original[K];
++            for (int i = 0; i < E; ++i) {
++                float dot = 0.f;
++                for (int j = 0; j < D; ++j) dot += router[i * D + j] * x[j];
++                score[i] = 1.f / (1.f + std::exp(-dot));
++                pick[i] = score[i] + bias[i];
++            }
++            for (int k = 0; k < K; ++k) {
++                int i = int(std::max_element(pick, pick + E) - pick);
++                original[k] = i;
++                pick[i] = -INFINITY;
++                sum += score[i];
++            }
++            float mass = 0.f;
++            for (int k = 0; k < K; ++k) {
++                int i = original[k];
++                float weight = 8.f * score[i] / (sum + 1e-20f);
++                slots[k] = int(map[i]);
++                if (map[i] >= 0) {
++                    w[k] += weight;
++                    continue;
++                }
++                mass += weight;
++                int best = -1;
++                float limit = tau;
++                for (int s = 0; s < K; ++s) {
++                    int j = original[s];
++                    if (map[j] >= 0 && err[i * E + j] < limit) {
++                        best = s;
++                        limit = err[i * E + j];
++                    }
++                }
++                if (best >= 0) w[best] += weight * scale[i * E + original[best]];
++                else for (int j = 0; j < D; ++j) delta[j] += weight * mean[i * D + j];
++            }
++            if (mass > 0.f) {
++                float z[R] = {};
++                for (int i = 0; i < R; ++i)
++                    for (int j = 0; j < D; ++j) z[i] += A[i * D + j] * x[j];
++                for (int j = 0; j < D; ++j) {
++                    float d = 0.f;
++                    for (int i = 0; i < R; ++i) d += B[j * R + i] * z[i];
++                    delta[j] += mass * d;
++                }
++            }
++        };
++        on_threads(n, row);
++        {
++            struct RestorePicks {
++                Engine& engine;
++                float* previous;
++                ~RestorePicks() { engine.step_ids_ = nullptr; engine.h_wts_ = previous; }
++            } restore{*this, h_wts_};
++            step_ids_ = ids.data();
++            h_wts_ = weights.data();
++            moe(layer, il, n);
++        }
++        for (int i = 0; i < n * D; ++i) h_cpu_[i] += correction[i];
++        moe_add(n);
++        layer_tail(layer, il, n);
++    }
++    return;
++}
