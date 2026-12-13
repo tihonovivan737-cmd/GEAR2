@@ -5,6 +5,7 @@ The wrapped model still occupies its original memory. The paper's original top-k
 and routing weights are preserved. Looped layers share one wrapper and residual.
 """
 import math
+import os
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -177,7 +178,7 @@ def load_compacted(model, checkpoint, map_location='cpu'):
     Loading starts with the full base model and then replaces its expert tensors.
     The saved overlay is not a standalone HF or GGUF checkpoint.
     """
-    state=torch.load(checkpoint,map_location=map_location,weights_only=True)
+    state=torch.load(checkpoint,map_location=map_location,weights_only=True, mmap=isinstance(checkpoint, (str, os.PathLike)))
     layers=state['layers']
     first=next(iter(layers.values()))
     wrappers=install(model,rank=first['A'].shape[0])
